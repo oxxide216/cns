@@ -6,10 +6,11 @@
 #include "shl/shl-defs.h"
 
 #define SENT_BUFFER_CAP                16
-#define PING_PONG_ROBUSTNESS_FACTOR    10
+#define ROBUSTNESS_FACTOR              10
 #define INITIAL_RETRANSMISSION_TIMEOUT 1000
 #define RETRANSMISSION_TIMEOUT_FACTOR  2
 #define MAX_RETRANSMISSIONS_COUNT      3
+#define HEART_BEAT_TIMEOUT             10000
 
 #ifndef CNS_RUDP_ACTUALLY_RELIABLE
 static bool cns_udp_send_doppelganger(CnsUdpDest *dest, u8 *data, u64 data_len) {
@@ -49,6 +50,7 @@ struct CnsRudpConnection {
   CnsCtx                      *ctx;
   CnsUdpDest                  *dest;
   CnsConnection               *internal;
+  CnsTimer                    *heart_beat_timer;
   void                        *user_data;
   bool                         received_ping;
   bool                         received_pong;
@@ -59,11 +61,14 @@ struct CnsRudpConnection {
   SentMessage                 *sent_buffer[SENT_BUFFER_CAP];
   u32                          sent_buffer_len;
   bool                         owns_dest;
+  bool                         received_heart_beat_pong;
 };
 
 typedef enum {
   PacketKindPing = 0,
   PacketKindPong,
+  PacketKindHBPing,
+  PacketKindHBPong,
   PacketKindData,
   PacketKindAck,
   PacketKindLost,
@@ -114,8 +119,10 @@ static void encode_packet_header(Bytes *buffer, PacketHeader *header) {
   DA_APPEND(*buffer, kind);
 
   switch (header->kind) {
-  case PacketKindPing: break;
-  case PacketKindPong: break;
+  case PacketKindPing:   break;
+  case PacketKindPong:   break;
+  case PacketKindHBPing: break;
+  case PacketKindHBPong: break;
 
   case PacketKindData: {
     bytes_align(buffer, sizeof(u64));
@@ -171,8 +178,10 @@ static DecodingResult decode_packet_header(PacketHeader *header, u8 **data, u64 
   --*len;
 
   switch (header->kind) {
-  case PacketKindPing: return DecodingResultOk;
-  case PacketKindPong: return DecodingResultOk;
+  case PacketKindPing:   return DecodingResultOk;
+  case PacketKindPong:   return DecodingResultOk;
+  case PacketKindHBPing: return DecodingResultOk;
+  case PacketKindHBPong: return DecodingResultOk;
 
   case PacketKindData: {
     if (!decode_alignment(data_begin, data, len, sizeof(u64)))
@@ -233,6 +242,8 @@ static void connection_destroy(CnsRudpConnection *connection) {
     connection->disconnected_cb(connection->ctx, connection);
   if (connection->internal)
     cns_close(connection->ctx, connection->internal);
+  if (connection->heart_beat_timer)
+    cns_stop_timer(connection->heart_beat_timer);
   if (connection->owns_dest)
     cns_udp_destroy_dest(connection->dest);
   if (connection->send_buffer.items)
@@ -269,12 +280,12 @@ static bool generic_on_data(CnsCtx *ctx, CnsRudpConnection *connection,
         if (connection->received_pong)
           if (connection->connected_cb(ctx, connection) != CnsResultOk)
             return false;
-        PacketHeader header = {
+        PacketHeader new_header = {
           .kind = PacketKindPong,
         };
         connection->send_buffer.len = 0;
-        encode_packet_header(&connection->send_buffer, &header);
-        for (u32 i = 0; i < PING_PONG_ROBUSTNESS_FACTOR; ++i)
+        encode_packet_header(&connection->send_buffer, &new_header);
+        for (u32 i = 0; i < ROBUSTNESS_FACTOR; ++i)
           cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
       }
     } break;
@@ -287,11 +298,36 @@ static bool generic_on_data(CnsCtx *ctx, CnsRudpConnection *connection,
       }
     } break;
 
+    case PacketKindHBPing: {
+      PacketHeader new_header = {
+        .kind = PacketKindHBPong,
+      };
+      connection->send_buffer.len = 0;
+      encode_packet_header(&connection->send_buffer, &new_header);
+      for (u32 i = 0; i < ROBUSTNESS_FACTOR; ++i)
+        cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
+    } break;
+
+    case PacketKindHBPong: {
+      connection->received_heart_beat_pong = true;
+    } break;
+
     case PacketKindData: {
       if (header.as.data.index == connection->receive_counter + 1) {
         if (connection->data_cb(ctx, connection, data, header.as.data.size) != CnsResultOk)
           return false;
         ++connection->receive_counter;
+        PacketHeader new_header = {
+          .kind = PacketKindAck,
+          .as = {
+            .ack = {
+              .index = header.as.data.index,
+            },
+          },
+        };
+        connection->send_buffer.len = 0;
+        encode_packet_header(&connection->send_buffer, &new_header);
+        cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
       } else if (header.as.data.index > connection->receive_counter + 1) {
         PacketHeader new_header = {
           .kind = PacketKindLost,
@@ -299,6 +335,18 @@ static bool generic_on_data(CnsCtx *ctx, CnsRudpConnection *connection,
             .lost = {
               .from = connection->receive_counter + 1,
               .len = header.as.data.index - connection->receive_counter,
+            },
+          },
+        };
+        connection->send_buffer.len = 0;
+        encode_packet_header(&connection->send_buffer, &new_header);
+        cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
+      } else {
+        PacketHeader new_header = {
+          .kind = PacketKindAck,
+          .as = {
+            .ack = {
+              .index = header.as.data.index,
             },
           },
         };
@@ -343,6 +391,30 @@ static bool generic_on_data(CnsCtx *ctx, CnsRudpConnection *connection,
   return true;
 }
 
+#include <stdio.h>
+
+static CnsResult on_heart_beat_tick(CnsCtx *ctx, CnsTimer *timer) {
+  (void) ctx;
+
+  CnsRudpConnection *connection = cns_get_timer_user_data(timer);
+
+  if (connection->received_heart_beat_pong) {
+    connection->received_heart_beat_pong = false;
+
+    PacketHeader new_header = {
+      .kind = PacketKindHBPing,
+    };
+    connection->send_buffer.len = 0;
+    encode_packet_header(&connection->send_buffer, &new_header);
+    for (u32 i = 0; i < ROBUSTNESS_FACTOR; ++i)
+      cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
+  } else {
+    connection_destroy(connection);
+  }
+
+  return CnsResultOk;
+}
+
 static CnsResult server_on_connected(CnsCtx *ctx, CnsConnection *_connection) {
   RudpCtx *rudp = cns_get_user_data(ctx);
 
@@ -354,7 +426,12 @@ static CnsResult server_on_connected(CnsCtx *ctx, CnsConnection *_connection) {
   connection->ctx = ctx;
   connection->dest = cns_udp_get_connection_dest(_connection);
   connection->internal = _connection;
+  connection->heart_beat_timer =
+    cns_start_timer(ctx, HEART_BEAT_TIMEOUT,
+                    HEART_BEAT_TIMEOUT, on_heart_beat_tick);
   connection->received_pong = true;
+  connection->received_heart_beat_pong = true;
+  cns_set_timer_user_data(connection->heart_beat_timer, connection);
   DA_APPEND(rudp->connections, connection);
 
   cns_set_connection_user_data(_connection, connection);
@@ -400,11 +477,9 @@ static CnsResult client_on_data(CnsCtx *ctx, const char *addr, u16 port, u8 *dat
 static CnsResult on_retransmission_timeout(CnsCtx *ctx, CnsTimer *timer) {
   SentMessage *message = cns_get_timer_user_data(timer);
 
-  if (message->retransmissions_count < MAX_RETRANSMISSIONS_COUNT)
-    cns_udp_send(message->connection->dest, message->data, message->len);
+  cns_udp_send(message->connection->dest, message->data, message->len);
 
-  ++message->retransmissions_count;
-  if (message->retransmissions_count <= MAX_RETRANSMISSIONS_COUNT) {
+  if (++message->retransmissions_count < MAX_RETRANSMISSIONS_COUNT) {
     u64 timeout = INITIAL_RETRANSMISSION_TIMEOUT;
     for (u32 i = 0; i < message->retransmissions_count; ++i)
       timeout *= RETRANSMISSION_TIMEOUT_FACTOR;
@@ -412,8 +487,6 @@ static CnsResult on_retransmission_timeout(CnsCtx *ctx, CnsTimer *timer) {
     message->retransmission_timer =
       cns_start_timer(ctx, timeout, 0, on_retransmission_timeout);
     cns_set_timer_user_data(message->retransmission_timer, message);
-  } else {
-    connection_destroy(message->connection);
   }
 
   return CnsResultOk;
@@ -477,15 +550,20 @@ CnsRudpConnection *cns_rudp_connect(CnsCtx *ctx, const char *addr, u16 port, Cns
   connection->disconnected_cb = info->disconnected_cb;
   connection->ctx = ctx;
   connection->dest = dest;
+  connection->heart_beat_timer =
+    cns_start_timer(ctx, HEART_BEAT_TIMEOUT,
+                    HEART_BEAT_TIMEOUT, on_heart_beat_tick);
   connection->received_ping = true;
   connection->owns_dest = true;
+  connection->received_heart_beat_pong = true;
+  cns_set_timer_user_data(connection->heart_beat_timer, connection);
   DA_APPEND(rudp->connections, connection);
 
   PacketHeader new_header = {
     .kind = PacketKindPing,
   };
   encode_packet_header(&connection->send_buffer, &new_header);
-  for (u32 i = 0; i < PING_PONG_ROBUSTNESS_FACTOR; ++i)
+  for (u32 i = 0; i < ROBUSTNESS_FACTOR; ++i)
     cns_udp_send(connection->dest, connection->send_buffer.items, connection->send_buffer.len);
 
   return connection;
