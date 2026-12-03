@@ -61,11 +61,13 @@ CnsResult data(CnsCtx *ctx, CnsConnection *connection, unsigned char *data, unsi
 }
 
 void disconnected(CnsCtx *ctx, CnsConnection *connection) {
+  (void) ctx;
+
   printf("[INFO] Client disconnected\n");
 
   u64 client_index = (u64) cns_get_connection_user_data(connection);
 
-  cns_stop_timer(ctx, client_timers[client_index]);
+  cns_stop_timer(client_timers[client_index]);
 
   --clients_len;
   memmove(client_connections + client_index,

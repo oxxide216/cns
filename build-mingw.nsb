@@ -6,7 +6,14 @@ cc = x86_64-w64-mingw32-gcc
 [cns]
 type = static_lib
 cc = $cc
-src = src/**.c
+src = src/cns.c
+cflags = $cflags
+incpath = $build_dir
+
+[rudp]
+type = static_lib
+cc = $cc
+src = src/rudp.c
 cflags = $cflags
 incpath = $build_dir
 
@@ -72,3 +79,17 @@ src = examples/simple-tls-client.c
 cflags = $cflags
 ldflags = $ldflags
 deps = cns
+
+[build/examples/simple-rudp-server.exe]
+cc = $cc
+src = examples/simple-rudp-server.c
+cflags = $cflags
+ldflags = $ldflags
+deps = cns rudp
+
+[build/examples/simple-rudp-client.exe]
+cc = $cc
+src = examples/simple-rudp-client.c
+cflags = $cflags
+ldflags = $ldflags
+deps = cns rudp

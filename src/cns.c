@@ -81,6 +81,7 @@ struct CnsTimer {
   u64               start_timeout_ms;
   u64               repeat_timeout_ms;
   void             *user_data;
+  bool              stopped;
   CnsTimerCallback  tick_cb;
   CnsTimer         *next;
 };
@@ -92,7 +93,7 @@ typedef Da(u8) Data;
 typedef struct {
   Fd                         fd;
   CnsProto                   proto;
-  unsigned int               receive_timeout;
+  u32                        receive_timeout;
   CnsConnection             *connections;
   CnsConnection             *connections_end;
   PollFds                    connection_poll_fds;
@@ -108,7 +109,7 @@ typedef struct {
 typedef Da(Server) Servers;
 
 typedef struct {
-  unsigned int               receive_timeout;
+  u32                        receive_timeout;
   bool                       connected;
   bool                       started_handshake; // TLS only
   CnsConnection             *connection;
@@ -124,7 +125,7 @@ typedef Da(TcpUnixTlsClient) TcpUnixTlsClients;
 
 typedef struct {
   Fd                  fd;
-  unsigned int        receive_timeout;
+  u32                 receive_timeout;
   Data                data;
   CnsAddrDataCallback data_cb;
 } UdpClient;
@@ -136,6 +137,7 @@ struct CnsCtx {
   PollFds            connected_client_poll_fds;
   UdpClient          udp_client;
   CnsTimer          *timers;
+  CnsTimer          *timers_end;
   void              *user_data;
   bool               stop;
   u32                tcp_unix_tls_clients_connected;
@@ -162,7 +164,7 @@ static void cns_sleep(u64 delay_ms) {
 #ifdef _WIN32
   Sleep(delay_ms);
 #else
-  usleep(delay_ms);
+  usleep(delay_ms * 1000);
 #endif
 }
 
@@ -212,9 +214,10 @@ CnsCtx *cns_create(void) {
 static void server_destroy(Server *server) {
   CnsConnection *connection = server->connections;
   while (connection) {
-    close_socket(connection->fd);
     if (connection->proto == CnsProtoTLS)
       tls_destroy_context(connection->tls);
+    if (connection->proto != CnsProtoUDP)
+      close_socket(connection->fd);
     CnsConnection *next = connection->next;
     free(connection);
     connection = next;
@@ -849,9 +852,8 @@ static void main_loop_clients_receive_data(CnsCtx *ctx) {
     if (data->len > 0 && ctx->udp_client.data_cb) {
       char address[64];
       inet_ntop(AF_INET, &address_info.sin_addr, address, sizeof(address));
-      if (ctx->udp_client.data_cb(ctx, address, ntohs(address_info.sin_port),
-                                  data->items, data->len) != CnsResultOk)
-        udp_client_destroy(&ctx->udp_client);
+      ctx->udp_client.data_cb(ctx, address, ntohs(address_info.sin_port),
+                              data->items, data->len);
     }
 
     data->len = 0;
@@ -859,11 +861,22 @@ static void main_loop_clients_receive_data(CnsCtx *ctx) {
 }
 
 void main_loop_timers_update(CnsCtx *ctx) {
-  u64 current_time_ms = get_current_time_ms();
-
+  CnsTimer *prev = NULL;
   CnsTimer **timer = &ctx->timers;
   while (*timer) {
+    if ((*timer)->stopped) {
+      if (ctx->timers_end == *timer)
+        ctx->timers_end = prev;
+
+      CnsTimer *next = (*timer)->next;
+      free(*timer);
+      *timer = next;
+
+      continue;
+    }
+
     bool stopped = false;
+    u64 current_time_ms = get_current_time_ms();
     if ((*timer)->last_tick_time_ms == 0) {
       u64 diff = current_time_ms - (*timer)->creation_time_ms;
       if (diff >= (*timer)->start_timeout_ms) {
@@ -885,16 +898,23 @@ void main_loop_timers_update(CnsCtx *ctx) {
     }
 
     if (stopped) {
+      if (ctx->timers_end == *timer)
+        ctx->timers_end = prev;
+
       CnsTimer *next = (*timer)->next;
       free(*timer);
       *timer = next;
     } else {
+      if (prev)
+        prev = prev->next;
+      else
+        prev = ctx->timers;
       timer = &(*timer)->next;
     }
   }
 }
 
-int cns_step(CnsCtx *ctx, unsigned int delay_ms) {
+i32 cns_step(CnsCtx *ctx, u32 delay_ms) {
   if (ctx->stop ||
       (ctx->servers.len == 0 &&
        ctx->tcp_unix_tls_clients.len == 0 &&
@@ -953,6 +973,11 @@ void cns_destroy(CnsCtx *ctx) {
     timer = next;
   }
 
+  if (ctx->not_connected_client_poll_fds.items)
+    free(ctx->not_connected_client_poll_fds.items);
+  if (ctx->connected_client_poll_fds.items)
+    free(ctx->connected_client_poll_fds.items);
+
   free(ctx);
 }
 
@@ -968,7 +993,7 @@ static i32 proto_to_socket_type(CnsProto proto) {
 }
 
 CnsError cns_resolve(const char *host_name, CnsProto proto,
-                     char *out_addr, unsigned int out_addr_len) {
+                     char *out_addr, u32 out_addr_len) {
   if (proto == CnsProtoUnix)
     return CnsErrorProtoNotSupported;
 
@@ -996,7 +1021,7 @@ CnsError cns_resolve(const char *host_name, CnsProto proto,
   return CnsErrorCouldNotResolve;
 }
 
-CnsError cns_listen(CnsCtx *ctx, unsigned short port, CnsListenInfo *info) {
+CnsError cns_listen(CnsCtx *ctx, u16 port, CnsListenInfo *info) {
   SockOpt enable = 1;
 
   Fd sock = socket(AF_INET, proto_to_socket_type(info->proto), 0);
@@ -1121,9 +1146,10 @@ void cns_close(CnsCtx *ctx, CnsConnection *connection) {
   if (connection->owner_server_index != (u32) -1) {
     Server *server = ctx->servers.items + connection->owner_server_index;
 
+    CnsConnection *prev = NULL;
     CnsConnection **_connection = &server->connections;
     u32 i = 0;
-    while (*_connection && i < server->connection_poll_fds.len) {
+    while (*_connection) {
       if (*_connection == connection) {
         if (server->disconnected_cb)
           server->disconnected_cb(ctx, connection);
@@ -1131,19 +1157,25 @@ void cns_close(CnsCtx *ctx, CnsConnection *connection) {
           tls_close_notify((*_connection)->tls);
           send_pending((*_connection)->fd, (*_connection)->tls);
         }
-        close_socket((*_connection)->fd);
+        if ((*_connection)->proto != CnsProtoUDP)
+          close_socket((*_connection)->fd);
         if ((*_connection)->proto == CnsProtoTLS)
           tls_destroy_context((*_connection)->tls);
         CnsConnection *next = (*_connection)->next;
         if (*_connection == server->connections_end)
-          server->connections_end = next;
+          server->connections_end = prev;
         free(*_connection);
         *_connection = next;
-        DA_REMOVE_AT(server->connection_poll_fds, i);
+        if (i < server->connection_poll_fds.len)
+          DA_REMOVE_AT(server->connection_poll_fds, i);
 
         break;
       }
 
+      if (prev)
+        prev = prev->next;
+      else
+        prev = server->connections;
       _connection = &(*_connection)->next;
       ++i;
     }
@@ -1168,7 +1200,7 @@ void cns_close(CnsCtx *ctx, CnsConnection *connection) {
   }
 }
 
-CnsError cns_tcp_connect(CnsCtx *ctx, const char *addr, unsigned short port,
+CnsError cns_tcp_connect(CnsCtx *ctx, const char *addr, u16 port,
                          CnsTcpConnectInfo *info, CnsConnection **out) {
   Fd sock = socket(AF_INET, SOCK_STREAM, 0);
   if (!is_correct_socket(sock))
@@ -1238,9 +1270,9 @@ CnsError cns_tcp_connect(CnsCtx *ctx, const char *addr, unsigned short port,
   return CnsErrorOk;
 }
 
-bool cns_tcp_send(CnsConnection *connection, unsigned char *data, unsigned long data_len) {
+bool cns_tcp_send(CnsConnection *connection, u8 *data, u64 data_len) {
   if (connection->proto != CnsProtoUDP)
-    return send(connection->fd, (char *) data, data_len, MSG_DONTWAIT) == (long) data_len;
+    return send(connection->fd, (char *) data, data_len, MSG_DONTWAIT) == (i64) data_len;
   return false;
 }
 
@@ -1296,7 +1328,7 @@ void cns_udp_enable_multicast_receive(CnsCtx *ctx, char *group) {
              (char *) &mreq, sizeof(mreq));
 }
 
-CnsUdpDest *cns_udp_create_dest(CnsCtx *ctx, const char *addr, unsigned short port) {
+CnsUdpDest *cns_udp_create_dest(CnsCtx *ctx, const char *addr, u16 port) {
   if (ctx->udp_client.fd == 0)
     return NULL;
 
@@ -1319,10 +1351,10 @@ CnsUdpDest *cns_udp_create_dest(CnsCtx *ctx, const char *addr, unsigned short po
   return dest;
 }
 
-bool cns_udp_send(CnsUdpDest *dest, unsigned char *data, unsigned long data_len) {
+bool cns_udp_send(CnsUdpDest *dest, u8 *data, u64 data_len) {
   return sendto(dest->fd, (char *) data, data_len, MSG_DONTWAIT,
                 (struct sockaddr *) &dest->address_info,
-                sizeof(dest->address_info)) == (long) data_len;
+                sizeof(dest->address_info)) == (i64) data_len;
 }
 
 void cns_udp_destroy_dest(CnsUdpDest *dest) {
@@ -1396,13 +1428,13 @@ CnsError cns_unix_connect(CnsCtx *ctx, const char *path,
   return CnsErrorOk;
 }
 
-bool cns_unix_send(CnsConnection *connection, unsigned char *data, unsigned long data_len) {
+bool cns_unix_send(CnsConnection *connection, u8 *data, u64 data_len) {
   if (connection->proto != CnsProtoUDP)
-    return send(connection->fd, (char *) data, data_len, MSG_DONTWAIT) == (long) data_len;
+    return send(connection->fd, (char *) data, data_len, MSG_DONTWAIT) == (i64) data_len;
   return false;
 }
 
-CnsError cns_tls_connect(CnsCtx *ctx, const char *host_name, unsigned short port,
+CnsError cns_tls_connect(CnsCtx *ctx, const char *host_name, u16 port,
                          CnsTlsConnectInfo *info, CnsConnection **out) {
   Fd sock = socket(AF_INET, SOCK_STREAM, 0);
   if (!is_correct_socket(sock))
@@ -1487,9 +1519,9 @@ CnsError cns_tls_connect(CnsCtx *ctx, const char *host_name, unsigned short port
   return CnsErrorOk;
 }
 
-bool cns_tls_send(CnsConnection *connection, unsigned char *data, unsigned long data_len) {
+bool cns_tls_send(CnsConnection *connection, u8 *data, u64 data_len) {
   if (connection->proto == CnsProtoTLS) {
-    bool result = tls_write(connection->tls, data, data_len) == (long) data_len;
+    bool result = tls_write(connection->tls, data, data_len) == (i64) data_len;
     send_pending(connection->fd, connection->tls);
     return result;
   }
@@ -1560,34 +1592,25 @@ CnsError cns_tls_enable(CnsCtx *ctx, CnsConnection *connection, const char *host
   return CnsErrorOk;
 }
 
-CnsTimer *cns_start_timer(CnsCtx *ctx, unsigned long start_timeout_ms,
-                          unsigned long repeat_timeout_ms, CnsTimerCallback tick_cb) {
-  LL_APPEND(ctx->timers, CnsTimer);
-  *ctx->timers = (CnsTimer) {
+CnsTimer *cns_start_timer(CnsCtx *ctx, u64 start_timeout_ms,
+                          u64 repeat_timeout_ms, CnsTimerCallback tick_cb) {
+  LL_PREPEND(ctx->timers, ctx->timers_end, CnsTimer);
+  *ctx->timers_end = (CnsTimer) {
     get_current_time_ms(),
     0,
     start_timeout_ms,
     repeat_timeout_ms,
     NULL,
+    false,
     tick_cb,
     NULL,
   };
 
-  return ctx->timers;
+  return ctx->timers_end;
 }
 
-void cns_stop_timer(CnsCtx *ctx, CnsTimer *timer) {
-  CnsTimer **_timer = &ctx->timers;
-  while (*_timer) {
-    if (*_timer == timer) {
-      CnsTimer *next = (*_timer)->next;
-      free(*_timer);
-      *_timer = next;
-      return;
-    }
-
-    _timer = &(*_timer)->next;
-  }
+void cns_stop_timer(CnsTimer *timer) {
+  timer->stopped = true;
 }
 
 void *cns_get_user_data(CnsCtx *ctx) {
@@ -1612,7 +1635,7 @@ char *cns_get_connection_address(CnsConnection *connection) {
   return NULL;
 }
 
-unsigned short cns_get_connection_port(CnsConnection *connection) {
+u16 cns_get_connection_port(CnsConnection *connection) {
   return ntohs(connection->address_info.sin_port);
 }
 
@@ -1634,13 +1657,12 @@ char *cns_udp_get_dest_address(CnsUdpDest *dest) {
   return dest->address;
 }
 
-unsigned short cns_udp_get_dest_port(CnsUdpDest *dest) {
+u16 cns_udp_get_dest_port(CnsUdpDest *dest) {
   return ntohs(dest->address_info.sin_port);
 }
 
 void cns_get_original_dst(CnsConnection *connection,
-                          unsigned char address[4],
-                          unsigned short *port) {
+                          u8 address[4], u16 *port) {
   struct sockaddr_in addr;
   socklen_t addr_size = sizeof(addr);
   getsockopt(connection->fd, SOL_IP, SO_ORIGINAL_DST, &addr, &addr_size);
@@ -1650,7 +1672,7 @@ void cns_get_original_dst(CnsConnection *connection,
 }
 
 void cns_get_original_dst_str(CnsConnection *connection, char *address,
-                              unsigned int address_len, unsigned short *port) {
+                              u32 address_len, u16 *port) {
   struct sockaddr_in addr;
   socklen_t addr_size = sizeof(addr);
   getsockopt(connection->fd, SOL_IP, SO_ORIGINAL_DST, &addr, &addr_size);
@@ -1677,3 +1699,19 @@ char *cns_get_error_str(CnsError error) {
 
   return NULL;
 }
+
+#define DEF_TOGGLE_NET_ORD(type)                            \
+  type cns_toggle_net_ord_##type(type value) {              \
+    u8 result[sizeof(value)];                               \
+    u16 test = 1;                                           \
+    if (*(u8 *) &test)                                      \
+      for (u8 i = 0; i < sizeof(value); ++i)                \
+        result[i] = ((u8 *) &value)[sizeof(value) - i - 1]; \
+    else                                                    \
+      *(type *) result = value;                             \
+    return *(type *) result;                                \
+  }
+
+DEF_TOGGLE_NET_ORD(u64)
+DEF_TOGGLE_NET_ORD(u32)
+DEF_TOGGLE_NET_ORD(u16)

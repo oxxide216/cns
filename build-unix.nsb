@@ -3,7 +3,13 @@ build_dir = build
 
 [cns]
 type = static_lib
-src = src/**.c
+src = src/cns.c
+cflags = $cflags
+incpath = $build_dir
+
+[rudp]
+type = static_lib
+src = src/rudp.c
 cflags = $cflags
 incpath = $build_dir
 
@@ -51,3 +57,13 @@ deps = cns
 src = examples/simple-tls-client.c
 cflags = $cflags
 deps = cns
+
+[build/examples/simple-rudp-server]
+src = examples/simple-rudp-server.c
+cflags = $cflags
+deps = cns rudp
+
+[build/examples/simple-rudp-client]
+src = examples/simple-rudp-client.c
+cflags = $cflags
+deps = cns rudp
