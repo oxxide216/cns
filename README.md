@@ -7,10 +7,10 @@ Simple networking library written in C, providing an asynchronous interface over
 ```shell
 cc -o nsb nsb.c
 cp build-<target-platform>.nsb build.nsb
-./nsb
+./nsb -a
 ```
 
-Now you have libcns.a!
+Now you have libcns, librudp and examples in build/examples/!
 
 ## Usage
 
