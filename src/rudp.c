@@ -5,6 +5,8 @@
 #include "cns/rudp.h"
 #include "shl/shl-defs.h"
 
+#define CNS_RUDP_ACTUALLY_RELIABLE
+
 #define SENT_BUFFER_CAP                16
 #define ROBUSTNESS_FACTOR              10
 #define INITIAL_RETRANSMISSION_TIMEOUT 1000
