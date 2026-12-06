@@ -1,13 +1,13 @@
 cflags = -Wall -Wextra -Iinclude -Ilibs/tlse -Ilibs
 build_dir = build
 
-[cns]
+[$build_dir/cns]
 type = static_lib
 src = src/cns.c
 cflags = $cflags
 incpath = $build_dir
 
-[rudp]
+[$build_dir/rudp]
 type = static_lib
 src = src/rudp.c
 cflags = $cflags
@@ -16,54 +16,54 @@ incpath = $build_dir
 [build/examples/simple-tcp-server]
 src = examples/simple-tcp-server.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-tcp-client]
 src = examples/simple-tcp-client.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-udp-server]
 src = examples/simple-udp-server.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-udp-client]
 src = examples/simple-udp-client.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-udp-multicast-server]
 src = examples/simple-udp-multicast-server.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-udp-multicast-client]
 src = examples/simple-udp-multicast-client.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-unix-server]
 src = examples/simple-unix-server.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-unix-client]
 src = examples/simple-unix-client.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-tls-client]
 src = examples/simple-tls-client.c
 cflags = $cflags
-deps = cns
+deps = $build_dir/cns
 
 [build/examples/simple-rudp-server]
 src = examples/simple-rudp-server.c
 cflags = $cflags
-deps = cns rudp
+deps = $build_dir/cns $build_dir/rudp
 
 [build/examples/simple-rudp-client]
 src = examples/simple-rudp-client.c
 cflags = $cflags
-deps = cns rudp
+deps = $build_dir/cns $build_dir/rudp
