@@ -1,5 +1,3 @@
-// TODO: heartbeat
-
 #include <limits.h>
 
 #include "cns/rudp.h"
@@ -7,7 +5,7 @@
 
 #define CNS_RUDP_ACTUALLY_RELIABLE
 
-#define SENT_BUFFER_CAP                16
+#define SENT_BUFFER_CAP                64
 #define ROBUSTNESS_FACTOR              10
 #define INITIAL_RETRANSMISSION_TIMEOUT 1000
 #define RETRANSMISSION_TIMEOUT_FACTOR  2
