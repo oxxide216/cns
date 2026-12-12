@@ -61,17 +61,17 @@ typedef struct {
 } CnsListenInfo;
 
 typedef struct {
-  u32                       receive_timeout;
-  CnsConnectedCallback      connected_cb;
-  CnsConnectionDataCallback data_cb;
-  CnsDisconnectedCallback   disconnected_cb;
+  u32                        receive_timeout;
+  CnsConnectedCallback       connected_cb;
+  CnsConnectionDataCallback  data_cb;
+  CnsDisconnectedCallback    disconnected_cb;
   const char                *interface;
 } CnsTcpConnectInfo;
 
 typedef struct {
-  u32                 receive_timeout; // Client only
-  CnsAddrDataCallback data_cb;         // Client only
-  const char                *interface;
+  u32                  receive_timeout; // Client only
+  CnsAddrDataCallback  data_cb;         // Client only
+  const char          *interface;
 } CnsUdpInitInfo;
 
 typedef struct {
@@ -82,10 +82,10 @@ typedef struct {
 } CnsUnixConnectInfo;
 
 typedef struct {
-  u32                       receive_timeout;
-  CnsConnectedCallback      connected_cb;
-  CnsConnectionDataCallback data_cb;
-  CnsDisconnectedCallback   disconnected_cb;
+  u32                        receive_timeout;
+  CnsConnectedCallback       connected_cb;
+  CnsConnectionDataCallback  data_cb;
+  CnsDisconnectedCallback    disconnected_cb;
   const char                *interface;
 } CnsTlsConnectInfo;
 
