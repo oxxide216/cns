@@ -17,6 +17,8 @@
 #include <signal.h>
 #include <linux/netfilter_ipv4.h>
 #include <string.h>
+#include <sys/types.h>
+#include <ifaddrs.h>
 #endif
 
 #include "cns/cns.h"
@@ -245,13 +247,40 @@ static bool bind_interface(Fd sock, const char *interface) {
   ) != SOCKET_ERROR;
   
 #else
-  return setsockopt(
-    sock,
-    SOL_SOCKET,
-    SO_BINDTODEVICE,
-    interface,
-    strlen(interface) + 1
-  ) == 0;
+  struct ifaddrs *ifaddr;
+
+  if (getifaddrs(&ifaddr) == -1) {
+    return false;
+  }
+
+  for (struct ifaddrs *ifa = ifaddr; ifa != NULL;
+       ifa = ifa->ifa_next) {
+
+    if (ifa->ifa_addr == NULL)
+      continue;
+
+    if (strcmp(ifa->ifa_name, interface) == 0 &&
+        ifa->ifa_addr->sa_family == AF_INET) {
+
+      struct sockaddr_in addr = {0};
+
+      addr.sin_family = AF_INET;
+      addr.sin_addr = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+      addr.sin_port = 0;
+
+      bool result = bind(
+        sock,
+        (struct sockaddr *)&addr,
+        sizeof(addr)
+      ) == 0;
+
+      freeifaddrs(ifaddr);
+      return result;
+    }
+  }
+
+  freeifaddrs(ifaddr);
+  return false;
 #endif
 }
 
@@ -1122,11 +1151,6 @@ CnsError cns_listen(CnsCtx *ctx, u16 port, CnsListenInfo *info) {
   Fd sock = socket(AF_INET, proto_to_socket_type(info->proto), 0);
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
-
-  if (!bind_interface(sock, info->interface)) {
-    close_socket(sock);
-    return CnsErrorCouldNotBind;
-  }
 
   if (!info->do_not_reuse_address)
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));

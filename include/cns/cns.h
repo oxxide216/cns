@@ -58,7 +58,6 @@ typedef struct {
   CnsBytes                  cert;                 // TLS only
   CnsBytes                  key;                  // TLS only
   bool                      do_not_reuse_address;
-  const char                *interface;           // NULL uses default routing
 } CnsListenInfo;
 
 typedef struct {
