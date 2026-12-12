@@ -2,6 +2,9 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #include <afunix.h>
+#include <iphlpapi.h>
+#include <iptypes.h>
+#include <ws2tcpip.h>
 #else
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -13,6 +16,9 @@
 #include <netdb.h>
 #include <signal.h>
 #include <linux/netfilter_ipv4.h>
+#include <string.h>
+#include <sys/types.h>
+#include <ifaddrs.h>
 #endif
 
 #include "cns/cns.h"
@@ -157,6 +163,124 @@ static bool is_correct_socket(Fd socket) {
   return socket != INVALID_SOCKET;
 #else
   return socket >= 0;
+#endif
+}
+
+static bool bind_interface(Fd sock, const char *interface) {
+  if (interface == NULL)
+    return true;
+
+  if (interface[0] == '\0')
+    return false;
+
+#ifdef _WIN32
+  ULONG size = 0;
+
+  ULONG result = GetAdaptersAddresses(
+    AF_INET,
+    GAA_FLAG_SKIP_ANYCAST |
+    GAA_FLAG_SKIP_MULTICAST |
+    GAA_FLAG_SKIP_DNS_SERVER,
+    NULL, NULL, &size
+  );
+
+  if (result != ERROR_BUFFER_OVERFLOW)
+    return false;
+
+  IP_ADAPTER_ADDRESSES *adapters = malloc(size);
+  if (adapters == NULL)
+    return false;
+
+  result = GetAdaptersAddresses(
+    AF_INET,
+    GAA_FLAG_SKIP_ANYCAST |
+    GAA_FLAG_SKIP_MULTICAST |
+    GAA_FLAG_SKIP_DNS_SERVER,
+    NULL, adapters, &size
+  );
+
+  DWORD index = 0;
+
+  if (result == NO_ERROR) {
+    int name_len = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS,
+      interface, -1, NULL, 0
+    );
+
+    if (name_len > 0) {
+      wchar_t *wide_name = malloc(name_len * sizeof(wchar_t));
+
+      if (wide_name != NULL) {
+        if (MultiByteToWideChar(
+              CP_UTF8, MB_ERR_INVALID_CHARS,
+              interface, -1, wide_name, name_len)) {
+
+          for (IP_ADAPTER_ADDRESSES *adapter = adapters;
+               adapter != NULL;
+               adapter = adapter->Next) {
+            if (adapter->FriendlyName != NULL &&
+                wcscmp(adapter->FriendlyName, wide_name) == 0) {
+              index = adapter->Ipv4IfIndex;
+              break;
+            }
+          }
+        }
+
+        free(wide_name);
+      }
+    }
+  }
+
+  free(adapters);
+
+  if (index == 0)
+    return false;
+
+  DWORD network_index = htonl(index);
+
+  return setsockopt(
+    sock,
+    IPPROTO_IP,
+    IP_UNICAST_IF,
+    (const char *)&network_index,
+    sizeof(network_index)
+  ) != SOCKET_ERROR;
+  
+#else
+  struct ifaddrs *ifaddr;
+
+  if (getifaddrs(&ifaddr) == -1) {
+    return false;
+  }
+
+  for (struct ifaddrs *ifa = ifaddr; ifa != NULL;
+       ifa = ifa->ifa_next) {
+
+    if (ifa->ifa_addr == NULL)
+      continue;
+
+    if (strcmp(ifa->ifa_name, interface) == 0 &&
+        ifa->ifa_addr->sa_family == AF_INET) {
+
+      struct sockaddr_in addr = {0};
+
+      addr.sin_family = AF_INET;
+      addr.sin_addr = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+      addr.sin_port = 0;
+
+      bool result = bind(
+        sock,
+        (struct sockaddr *)&addr,
+        sizeof(addr)
+      ) == 0;
+
+      freeifaddrs(ifaddr);
+      return result;
+    }
+  }
+
+  freeifaddrs(ifaddr);
+  return false;
 #endif
 }
 
@@ -1206,6 +1330,11 @@ CnsError cns_tcp_connect(CnsCtx *ctx, const char *addr, u16 port,
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
 
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
+
   make_non_blocking(sock);
 
   struct sockaddr_in address;
@@ -1282,6 +1411,11 @@ CnsError cns_udp_init(CnsCtx *ctx, CnsUdpInitInfo *info) {
   Fd sock = socket(AF_INET, SOCK_DGRAM, 0);
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
+
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
 
   setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
   make_non_blocking(sock);
@@ -1439,6 +1573,11 @@ CnsError cns_tls_connect(CnsCtx *ctx, const char *host_name, u16 port,
   Fd sock = socket(AF_INET, SOCK_STREAM, 0);
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
+
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
 
   make_non_blocking(sock);
 
