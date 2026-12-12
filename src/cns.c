@@ -2,6 +2,9 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #include <afunix.h>
+#include <iphlpapi.h>
+#include <iptypes.h>
+#include <ws2tcpip.h>
 #else
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -169,8 +172,78 @@ static bool bind_interface(Fd sock, const char *interface) {
     return false;
 
 #ifdef _WIN32
-  (void)sock;   
-  return false;  //TODO: Realise this for Windows
+  ULONG size = 0;
+
+  ULONG result = GetAdaptersAddresses(
+    AF_INET,
+    GAA_FLAG_SKIP_ANYCAST |
+    GAA_FLAG_SKIP_MULTICAST |
+    GAA_FLAG_SKIP_DNS_SERVER,
+    NULL, NULL, &size
+  );
+
+  if (result != ERROR_BUFFER_OVERFLOW)
+    return false;
+
+  IP_ADAPTER_ADDRESSES *adapters = malloc(size);
+  if (adapters == NULL)
+    return false;
+
+  result = GetAdaptersAddresses(
+    AF_INET,
+    GAA_FLAG_SKIP_ANYCAST |
+    GAA_FLAG_SKIP_MULTICAST |
+    GAA_FLAG_SKIP_DNS_SERVER,
+    NULL, adapters, &size
+  );
+
+  DWORD index = 0;
+
+  if (result == NO_ERROR) {
+    int name_len = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS,
+      interface, -1, NULL, 0
+    );
+
+    if (name_len > 0) {
+      wchar_t *wide_name = malloc(name_len * sizeof(wchar_t));
+
+      if (wide_name != NULL) {
+        if (MultiByteToWideChar(
+              CP_UTF8, MB_ERR_INVALID_CHARS,
+              interface, -1, wide_name, name_len)) {
+
+          for (IP_ADAPTER_ADDRESSES *adapter = adapters;
+               adapter != NULL;
+               adapter = adapter->Next) {
+            if (adapter->FriendlyName != NULL &&
+                wcscmp(adapter->FriendlyName, wide_name) == 0) {
+              index = adapter->Ipv4IfIndex;
+              break;
+            }
+          }
+        }
+
+        free(wide_name);
+      }
+    }
+  }
+
+  free(adapters);
+
+  if (index == 0)
+    return false;
+
+  DWORD network_index = htonl(index);
+
+  return setsockopt(
+    sock,
+    IPPROTO_IP,
+    IP_UNICAST_IF,
+    (const char *)&network_index,
+    sizeof(network_index)
+  ) != SOCKET_ERROR;
+  
 #else
   return setsockopt(
     sock,
