@@ -58,6 +58,7 @@ typedef struct {
   CnsBytes                  cert;                 // TLS only
   CnsBytes                  key;                  // TLS only
   bool                      do_not_reuse_address;
+  const char                *interface;           // NULL uses default routing
 } CnsListenInfo;
 
 typedef struct {
@@ -65,11 +66,13 @@ typedef struct {
   CnsConnectedCallback      connected_cb;
   CnsConnectionDataCallback data_cb;
   CnsDisconnectedCallback   disconnected_cb;
+  const char                *interface;
 } CnsTcpConnectInfo;
 
 typedef struct {
   u32                 receive_timeout; // Client only
   CnsAddrDataCallback data_cb;         // Client only
+  const char                *interface;
 } CnsUdpInitInfo;
 
 typedef struct {
@@ -84,6 +87,7 @@ typedef struct {
   CnsConnectedCallback      connected_cb;
   CnsConnectionDataCallback data_cb;
   CnsDisconnectedCallback   disconnected_cb;
+  const char                *interface;
 } CnsTlsConnectInfo;
 
 #ifdef __cplusplus

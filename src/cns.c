@@ -13,6 +13,7 @@
 #include <netdb.h>
 #include <signal.h>
 #include <linux/netfilter_ipv4.h>
+#include <string.h>
 #endif
 
 #include "cns/cns.h"
@@ -157,6 +158,27 @@ static bool is_correct_socket(Fd socket) {
   return socket != INVALID_SOCKET;
 #else
   return socket >= 0;
+#endif
+}
+
+static bool bind_interface(Fd sock, const char *interface) {
+  if (interface == NULL)
+    return true;
+
+  if (interface[0] == '\0')
+    return false;
+
+#ifdef _WIN32
+  (void)sock;   
+  return false;  //TODO: Realise this for Windows
+#else
+  return setsockopt(
+    sock,
+    SOL_SOCKET,
+    SO_BINDTODEVICE,
+    interface,
+    strlen(interface) + 1
+  ) == 0;
 #endif
 }
 
@@ -1028,6 +1050,11 @@ CnsError cns_listen(CnsCtx *ctx, u16 port, CnsListenInfo *info) {
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
 
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
+
   if (!info->do_not_reuse_address)
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
   make_non_blocking(sock);
@@ -1206,6 +1233,11 @@ CnsError cns_tcp_connect(CnsCtx *ctx, const char *addr, u16 port,
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
 
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
+
   make_non_blocking(sock);
 
   struct sockaddr_in address;
@@ -1282,6 +1314,11 @@ CnsError cns_udp_init(CnsCtx *ctx, CnsUdpInitInfo *info) {
   Fd sock = socket(AF_INET, SOCK_DGRAM, 0);
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
+
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
 
   setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
   make_non_blocking(sock);
@@ -1439,6 +1476,11 @@ CnsError cns_tls_connect(CnsCtx *ctx, const char *host_name, u16 port,
   Fd sock = socket(AF_INET, SOCK_STREAM, 0);
   if (!is_correct_socket(sock))
     return CnsErrorCouldNotCreateSocket;
+
+  if (!bind_interface(sock, info->interface)) {
+    close_socket(sock);
+    return CnsErrorCouldNotBind;
+  }
 
   make_non_blocking(sock);
 
